@@ -24,6 +24,9 @@
   
     .streak-card{padding:18px;margin-bottom:13px}.streak-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.streak-head h2{font-size:12px;margin:0 0 5px;font-weight:800}.streak-head p{font-size:9px;color:var(--muted);margin:0;line-height:1.6;max-width:430px}.streak-count{font-family:var(--mono);font-size:10px;color:var(--gold);white-space:nowrap;font-weight:700}.streak-days{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;margin:14px 0}.streak-day{border:1px solid var(--line);background:var(--surface2);border-radius:9px;padding:8px 2px;text-align:center;font-size:8px;color:var(--muted);line-height:1.4}.streak-day b{display:block;font:700 12px var(--mono);color:var(--text);margin-bottom:2px}.streak-day.done{border-color:#315640;background:#142119;color:var(--green)}.streak-day.done b{color:var(--green)}.streak-day.today{border-color:var(--gold);background:linear-gradient(145deg,#1f1a11,#111311);color:var(--gold)}.streak-day.today b{color:var(--gold)}
     .wallet-clean{padding:20px}.wc-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.wc-title{display:flex;align-items:center;gap:12px}.wc-title .wallet-symbol{margin:0;width:42px;height:42px;border-radius:12px}.wc-title strong{display:block;font-size:14px;font-weight:800}.wc-title span{display:block;font-size:10px;color:var(--muted);margin-top:2px}.wc-pill{font-size:9px;font-weight:700;color:var(--muted);border:1px solid var(--line);background:var(--surface2);border-radius:99px;padding:6px 11px;white-space:nowrap}.wc-pill.on{color:var(--green);border-color:#2a5a40;background:#12201a}.wc-address{margin-top:16px;padding:12px 14px;border:1px solid var(--line);background:var(--surface2);border-radius:10px;display:flex;align-items:center;justify-content:space-between;gap:10px}.wc-address small{display:block;font-size:9px;color:var(--muted);margin-bottom:5px}.wc-address code{font-family:var(--mono);font-size:12px;color:var(--text)}.wc-hint{margin:16px 0 0;font-size:10px;color:var(--muted);line-height:1.6}.wc-actions{margin-top:14px;display:flex;gap:8px}.wc-actions .primary-btn,.wc-actions .secondary-btn{flex:1}
+  
+    .ref-share{display:grid;gap:12px}.ref-link-box{padding:11px 13px;border:1px solid var(--line);background:var(--surface2);border-radius:10px}.ref-link-box small{display:block;font-size:9px;color:var(--muted);margin-bottom:5px}.ref-link-box code{display:block;font-family:var(--mono);font-size:11px;color:var(--gold);word-break:break-all}.ref-share .ref-action{display:grid;grid-template-columns:1fr 1fr;gap:8px}.ref-share .ref-action .primary-btn{grid-column:1/-1}.share-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px}
+    .server-offer-head{align-items:center}.so-title{display:flex;align-items:center;gap:12px}.so-title strong{font-size:12px}.so-art{width:56px;height:56px;flex:none;display:grid;place-items:center}.pack-art{height:40px;display:grid;place-items:center;margin-bottom:6px}
   </style>
   <style>
     .language-select{height:31px;max-width:92px;border:1px solid #303a45;border-radius:8px;background:#111720;color:#d7e0e5;padding:0 22px 0 8px;font:600 9px var(--font);outline:none}
@@ -155,14 +158,18 @@
       console.warn("AdsGram SDK initialization fallback active.", e);
     }
 
+    let lastAdError = "";
     async function triggerRewardedAd() {
+      lastAdError = "";
       try {
-        if (!window.Adsgram || typeof window.Adsgram.init !== "function") return false;
+        if (!window.Adsgram || typeof window.Adsgram.init !== "function") { lastAdError = "SDK not loaded"; return false; }
         if (!adController) adController = window.Adsgram.init({ blockId: ADSGRAM_BLOCK_ID });
         if (!adController || typeof adController.show !== "function") return false;
         const result = await adController.show();
+        if (!(result && result.done === true)) lastAdError = "not finished";
         return !!(result && result.done === true);
       } catch (err) {
+        lastAdError = (err && (err.description || err.message || err.state)) || "unknown";
         console.warn("AdsGram rewarded ad was not completed:", err);
         return false;
       }
@@ -193,15 +200,16 @@
     }
 
     async function api(path, options = {}) {
+      const { retries, ...fetchOpts } = options;
       const tg = window.Telegram && window.Telegram.WebApp;
       const initData = tg && tg.initData;
       if (!initData) throw new Error("no_telegram");
       let res, lastErr;
-      for (let attempt = 0; attempt < 4; attempt++) {
+      for (let attempt = 0; attempt < (retries || 4); attempt++) {
         try {
           res = await fetch(API_BASE + path, {
-            ...options,
-            headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': initData, ...(options.headers || {}) }
+            ...fetchOpts,
+            headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': initData, ...(fetchOpts.headers || {}) }
           });
           break;
         } catch (e) {
@@ -236,8 +244,21 @@
       }
     }
 
+    let globalBlocks = null, globalStats = null, pendingBlocks = 0, tick = 0;
+    async function fetchGlobal() {
+      try {
+        const [b, st] = await Promise.all([api('/api/blocks', { retries: 1 }), api('/api/stats', { retries: 1 })]);
+        globalBlocks = b.blocks; globalStats = st;
+      } catch (e) { /* sin conexión: se usan los datos locales */ }
+    }
+    async function flushBlocks() {
+      if (!pendingBlocks) return;
+      const n = Math.min(50, pendingBlocks); pendingBlocks -= n;
+      try { await api('/api/blocks', { method: 'POST', retries: 1, body: JSON.stringify({ count: n, level: levelFor(state.balance) }) }); }
+      catch (e) { pendingBlocks = Math.min(200, pendingBlocks + n); }
+    }
     async function syncFromServer() {
-      try { applyServerState(await api('/api/me')); save(); render(); }
+      try { applyServerState(await api('/api/me')); save(); await fetchGlobal(); render(); }
       catch (e) { console.warn("Server sync skipped:", e.message); }
     }
 
@@ -272,6 +293,13 @@
     }
 
     const TRANSLATIONS_MAP = [
+      ["refLinkLabel","Your referral link","Tu enlace de referido","你的推荐链接","Seu link de indicação"],
+      ["shareTelegram","Share on Telegram","Compartir en Telegram","在 Telegram 分享","Compartilhar no Telegram"],
+      ["shareOther","Share outside Telegram","Compartir fuera de Telegram","分享到其他应用","Compartilhar fora do Telegram"],
+      ["shareSheetTitle","Share your link","Comparte tu enlace","分享你的链接","Compartilhe seu link"],
+      ["shareText","🚀 Join me on VYCH Coin Miner, a mining game on Telegram!","🚀 Únete a VYCH Coin Miner, un juego de minería en Telegram.","🚀 加入 VYCH Coin Miner，Telegram 里的挖矿游戏！","🚀 Entre no VYCH Coin Miner, um jogo de mineração no Telegram!"],
+      ["communityBlocks","Community · yours: {n}","Comunidad · tuyos: {n}","社区 · 你的：{n}","Comunidade · seus: {n}"],
+      ["globalNoteLive","Community figures come from the server: blocks mined by players and AutoMine rentals. Wheel, ad and streak rewards are not included yet.","Las cifras de la comunidad vienen del servidor: bloques minados por jugadores y alquileres de AutoMine. Aún no incluyen ruleta, anuncios ni rachas.","社区数据来自服务器：玩家挖出的区块和 AutoMine 租赁。暂不包含转盘、广告和连续签到奖励。","Os números da comunidade vêm do servidor: blocos minerados por jogadores e aluguéis de AutoMine. Roleta, anúncios e sequências ainda não estão incluídos."],
       ["streakTitle","Daily streak","Racha diaria","每日连续签到","Sequência diária"],
       ["streakDesc","Claim every day for 7 days in a row and earn VYCH each day. On day 7 you also get a Basset server for 30 minutes.","Reclama cada día durante 7 días seguidos y gana VYCH diario. El día 7 recibes además un servidor Basset por 30 minutos.","连续 7 天每天领取，每天获得 VYCH。第 7 天还可获得 Basset 服务器 30 分钟。","Resgate todos os dias por 7 dias seguidos e ganhe VYCH diário. No dia 7 você ainda recebe um servidor Basset por 30 minutos."],
       ["streakProgress","{n} / 7 days","{n} / 7 días","{n} / 7 天","{n} / 7 dias"],
@@ -499,6 +527,9 @@
       ["leaderboardDesc","Global ranking across ecosystem miners.","Ranking global entre los mineros del ecosistema.","生态系统矿工全球排名。","Ranking global entre mineradores do ecossistema."]
     ];
     const RU_TRANSLATIONS={
+      refLinkLabel:"Ваша реферальная ссылка",shareTelegram:"Поделиться в Telegram",shareOther:"Поделиться вне Telegram",shareSheetTitle:"Поделитесь ссылкой",
+      shareText:"🚀 Присоединяйтесь к VYCH Coin Miner — майнинг-игре в Telegram!",communityBlocks:"Сообщество · ваши: {n}",
+      globalNoteLive:"Данные сообщества приходят с сервера: блоки игроков и аренда AutoMine. Колесо, реклама и серии пока не учитываются.",
       streakTitle:"Ежедневная серия",streakDesc:"Забирайте награду каждый день 7 дней подряд и получайте VYCH ежедневно. На 7-й день — ещё и сервер Basset на 30 минут.",
       streakProgress:"{n} / 7 дней",streakClaim:"Забрать день {n}",streakClaimed:"Получено сегодня · приходите завтра",
       streakDayToast:"День {n} получен · +{amount} VYCH",streakRewardToast:"День 7 · +{amount} VYCH и сервер Basset активен 30 минут",
@@ -763,18 +794,34 @@
       document.querySelectorAll("[data-nav]").forEach(b=>b.onclick=()=>{active=b.dataset.nav;render();window.scrollTo({top:0,behavior:"smooth"})});
     }
     function header(kicker,title,desc,tag){return '<div class="page-head"><div><div class="kicker">'+kicker+'</div><h1>'+title+'</h1><p>'+desc+'</p></div><div class="tag">'+tag+'</div></div>'}
+    function serverArt(id){
+      const C={basset:{n:1,a:"#7fbf9d",f:"#3a5446",g:0},atlas:{n:2,a:"#4cc3d9",f:"#2f6b78",g:.15},zenith:{n:3,a:"#b085e0",f:"#6a52a0",g:.28},elite:{n:4,a:"#e2bd72",f:"#a78635",g:.45}}[id]||{n:1,a:"#7fbf9d",f:"#3a5446",g:0};
+      const uh=C.n===1?16:9,gap=3,tot=C.n*uh+(C.n-1)*gap,top=(64-tot)/2,x=12,w=40;
+      let o='<svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true">';
+      if(C.g)o+='<defs><radialGradient id="gl-'+id+'"><stop offset="0" stop-color="'+C.a+'" stop-opacity="'+C.g+'"/><stop offset="1" stop-color="'+C.a+'" stop-opacity="0"/></radialGradient></defs><circle cx="32" cy="32" r="31" fill="url(#gl-'+id+')"/>';
+      if(C.n>=3)o+='<rect x="'+(x-3)+'" y="'+(top-4)+'" width="'+(w+6)+'" height="'+(tot+8)+'" rx="5" fill="none" stroke="'+C.f+'" stroke-width="1.5"/>';
+      for(let i=0;i<C.n;i++){const y=top+i*(uh+gap),cy=y+uh/2;
+        o+='<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+uh+'" rx="2.5" fill="#0e151d" stroke="'+C.f+'"/><circle cx="'+(x+6)+'" cy="'+cy+'" r="1.7" fill="'+C.a+'"/><circle cx="'+(x+11)+'" cy="'+cy+'" r="1.7" fill="'+C.a+'" opacity=".5"/><path d="M'+(x+18)+' '+cy+'h'+(w-24)+'" stroke="'+C.f+'" stroke-width="1.4" stroke-linecap="round"/>';}
+      return o+'</svg>';
+    }
+    function energyArt(i){
+      const col=i<2?"#6fd6a6":i<4?"#46d89b":"#e2bd72",bars=Math.min(6,i+1);
+      let o='<svg viewBox="0 0 64 36" width="64" height="36" aria-hidden="true"'+(i>=4?' style="filter:drop-shadow(0 0 4px '+col+')"':'')+'><rect x="2" y="3" width="54" height="30" rx="5" fill="none" stroke="'+col+'" stroke-width="2"/><rect x="57" y="13" width="5" height="10" rx="2" fill="'+col+'"/>';
+      for(let k=0;k<6;k++)o+='<rect x="'+(6+k*8.3)+'" y="8" width="6" height="20" rx="1.5" fill="'+(k<bars?col:"#26303b")+'"/>';
+      return o+'</svg>';
+    }
     function renderServerMenu(){
-      return '<section class="card manage-menu" aria-label="'+t("serverMenuTitle")+'"><div class="manage-menu-head"><div><h2>'+t("serverMenuTitle")+'</h2><p>'+t("serverMenuDesc")+'</p></div><button class="menu-close" data-close-menu="true">'+t("close")+'</button></div><div class="server-offers">'+servers.map(server=>'<article class="server-offer"><div class="server-offer-head"><strong>'+serverLabel(server)+'</strong><span>'+t("autoMine")+'</span></div><div class="server-yield">'+t("dailyBase",{amount:fmtInt(server.dailyReward)})+'</div><div class="offer-grid">'+durations.map((duration,i)=>'<button class="offer-btn" data-testid="button-rent-'+server.id+'-'+duration.days+'" data-server-id="'+server.id+'" data-days="'+duration.days+'" aria-label="'+serverLabel(server)+' · '+duration.label+' · '+fmtInt(server.prices[i])+'⭐ Stars · '+fmtInt(server.dailyReward*duration.days)+' VYCH"><strong>'+duration.label+'</strong><span>'+fmtInt(server.prices[i])+'⭐</span><small>+'+fmtInt(server.dailyReward*duration.days)+'</small></button>').join("")+'</div></article>').join("")+'</div><p class="formula-note"><strong>'+t("totalFormula")+'</strong> '+t("progressive")+'</p></section>';
+      return '<section class="card manage-menu" aria-label="'+t("serverMenuTitle")+'"><div class="manage-menu-head"><div><h2>'+t("serverMenuTitle")+'</h2><p>'+t("serverMenuDesc")+'</p></div><button class="menu-close" data-close-menu="true">'+t("close")+'</button></div><div class="server-offers">'+servers.map(server=>'<article class="server-offer"><div class="server-offer-head"><div class="so-title"><div class="so-art">'+serverArt(server.id)+'</div><strong>'+serverLabel(server)+'</strong></div><span>'+t("autoMine")+'</span></div><div class="server-yield">'+t("dailyBase",{amount:fmtInt(server.dailyReward)})+'</div><div class="offer-grid">'+durations.map((duration,i)=>'<button class="offer-btn" data-testid="button-rent-'+server.id+'-'+duration.days+'" data-server-id="'+server.id+'" data-days="'+duration.days+'" aria-label="'+serverLabel(server)+' · '+duration.label+' · '+fmtInt(server.prices[i])+'⭐ Stars · '+fmtInt(server.dailyReward*duration.days)+' VYCH"><strong>'+duration.label+'</strong><span>'+fmtInt(server.prices[i])+'⭐</span><small>+'+fmtInt(server.dailyReward*duration.days)+'</small></button>').join("")+'</div></article>').join("")+'</div><p class="formula-note"><strong>'+t("totalFormula")+'</strong> '+t("progressive")+'</p></section>';
     }
     function renderMultiplierMenu(){
       return '<section class="card manage-menu" aria-label="'+t("multiplierMenuTitle")+'"><div class="manage-menu-head"><div><h2>'+t("multiplierMenuTitle")+'</h2><p>'+t("multiplierMenuDesc")+'</p></div><button class="menu-close" data-close-menu="true">'+t("close")+'</button></div><div class="multiplier-offers">'+mults.map(item=>'<article class="multiplier-offer"><strong>×'+item.x+'</strong><span>+'+fmt(item.x*.5)+' '+t("perBlock")+'</span><button data-testid="button-buy-multiplier-'+item.x+'" data-mult="'+item.x+'">'+(state.multiplier===item.x?t("active"):fmtInt(item.stars)+"⭐")+'</button></article>').join("")+'</div><p class="purchase-disclaimer">'+t("noPayments")+'</p></section>';
     }
     function renderEnergyMenu(){
-      return '<section class="card manage-menu" aria-label="'+t("energyStore")+'"><div class="manage-menu-head"><div><h2>'+t("energyPackages")+'</h2><p>'+t("energyStoreDesc")+'</p></div><button class="menu-close" data-close-menu="true">'+t("close")+'</button></div><div class="energy-pack-grid">'+energyPacks.map((pack,i)=>'<article class="energy-pack"><strong>+'+fmtInt(pack.amount)+'</strong><span>'+t("energy")+'</span><button data-testid="button-buy-energy-'+i+'" data-energy-pack="'+i+'">'+fmtInt(pack.stars)+'⭐</button></article>').join("")+'</div><p class="purchase-disclaimer">'+t("noPayments")+'</p></section>';
+      return '<section class="card manage-menu" aria-label="'+t("energyStore")+'"><div class="manage-menu-head"><div><h2>'+t("energyPackages")+'</h2><p>'+t("energyStoreDesc")+'</p></div><button class="menu-close" data-close-menu="true">'+t("close")+'</button></div><div class="energy-pack-grid">'+energyPacks.map((pack,i)=>'<article class="energy-pack"><div class="pack-art">'+energyArt(i)+'</div><strong>+'+fmtInt(pack.amount)+'</strong><span>'+t("energy")+'</span><button data-testid="button-buy-energy-'+i+'" data-energy-pack="'+i+'">'+fmtInt(pack.stars)+'⭐</button></article>').join("")+'</div><p class="purchase-disclaimer">'+t("noPayments")+'</p></section>';
     }
     function renderBlockHistoryHtml(){
-      const blocks=(state.blocks||[]).slice(0,25);
-      return blocks.length?'<div class="block-list"><div class="block-row head"><span>'+t("blockLevel")+'</span><span>'+t("blockPower")+'</span><span>'+t("blockServer")+'</span><span>'+t("blockReward")+'</span><span>'+t("blockTime")+'</span></div>'+blocks.map((b,i)=>'<div class="block-row" data-testid="row-block-'+i+'"><span>'+t("level")+' '+b.level+'</span><span>×'+b.multiplier+'</span><span>'+historyServerLabel(b.server)+'</span><strong>+'+fmt(b.reward)+'</strong><span>'+timeAgo(b.time)+'</span></div>').join("")+'</div>':'<div class="block-empty">'+t("historyEmpty")+'</div>';
+      const rows=globalBlocks?globalBlocks.map(b=>{const sv=servers.find(x=>x.id===b.server_id);return {level:b.level,multiplier:b.multiplier,server:sv?serverLabel(sv):t("serverBase"),reward:Number(b.reward),time:new Date(b.created_at).getTime()}}):(state.blocks||[]).slice(0,25).map(b=>({level:b.level,multiplier:b.multiplier,server:historyServerLabel(b.server),reward:b.reward,time:b.time}));
+      return rows.length?'<div class="block-list"><div class="block-row head"><span>'+t("blockLevel")+'</span><span>'+t("blockPower")+'</span><span>'+t("blockServer")+'</span><span>'+t("blockReward")+'</span><span>'+t("blockTime")+'</span></div>'+rows.map((b,i)=>'<div class="block-row" data-testid="row-block-'+i+'"><span>'+t("level")+' '+b.level+'</span><span>×'+b.multiplier+'</span><span>'+b.server+'</span><strong>+'+fmt(b.reward)+'</strong><span>'+timeAgo(b.time)+'</span></div>').join("")+'</div>':'<div class="block-empty">'+t("historyEmpty")+'</div>';
     }
     function renderMinar(){
       const lvl=levelFor(state.balance),prog=levelProgress(state.balance),energy=state.energy,limit=cap(state),nextTarget=levelThresholds[Math.min(100,lvl+1)],until=lvl>=100?t("maxLevel"):t("nextLevel",{amount:fmtInt(Math.max(0,nextTarget-state.balance)),level:lvl+1});
@@ -806,7 +853,7 @@
     function renderRefsView(){
       const sum=state.claimedTiers.reduce((total,n)=>total+(tiers.find(tier=>tier.n===n)?.reward||0),0);
       return '<section class="page">'+header(t("refKicker"),t("refTitle"),t("refDesc"),t("refTag"))+
-      '<div class="panel-grid"><div><article class="card ref-hero"><div><div class="small-label">'+t("simulatedReferrals")+'</div><div class="big-stat" data-testid="value-referrals">'+fmtInt(state.referrals)+'</div><p>'+t("rewardsClaimed",{amount:fmtInt(sum)})+'</p></div><div class="ref-action"><button class="primary-btn" id="copyInvite" data-testid="button-copy-invite">'+t("copyInvite")+'</button></div></article></div>'+
+      '<div class="panel-grid"><div><article class="card ref-hero"><div><div class="small-label">'+t("simulatedReferrals")+'</div><div class="big-stat" data-testid="value-referrals">'+fmtInt(state.referrals)+'</div><p>'+t("rewardsClaimed",{amount:fmtInt(sum)})+'</p></div>'+refShareHtml()+'</article></div>'+
       '<div class="tier-list">'+tiers.map(tier=>{const claimed=state.claimedTiers.includes(tier.n),pct=Math.min(100,state.referrals/tier.n*100),ready=state.referrals>=tier.n&&!claimed;return '<article class="card tier-card '+(claimed?"claimed":"")+'" data-testid="tier-card-'+tier.n+'"><div class="tier-number">'+tier.n+'</div><div class="tier-main"><strong>'+tier.n+' '+t(tier.n===1?"referral":"referrals")+' <span style="color:#8d98a0;font-weight:500">· +'+fmtInt(tier.reward)+' VYCH'+(tier.capacity?" · "+t("referralCapacityBonus"):"")+'</span></strong><div class="tier-progress"><i style="width:'+pct+'%"></i></div><span>'+fmtInt(Math.min(state.referrals,tier.n))+' / '+fmtInt(tier.n)+' '+t("toUnlock")+'</span></div><div class="tier-status">'+(claimed?t("claimed"):ready?t("available"):t("pending"))+'</div></article>'}).join("")+'</div></div><p class="purchase-disclaimer">'+t("referralUnverified")+'</p></section>';
     }
     function spinRewardText(spin){
@@ -864,7 +911,7 @@
     }
     function renderStatsView(){
       const share=state.balance/TOTAL_SUPPLY*100;
-      const globalMined=state.balance;
+      const globalMined=globalStats?globalStats.minedTotal:state.balance;
       const globalProgress=Math.min(100,globalMined/MINING_ALLOCATION*100);
       const personalProgress=Math.min(100,state.balance/MINING_ALLOCATION*100);
       
@@ -873,8 +920,8 @@
       '<div class="leaderboard-row user-row"><div class="leaderboard-rank">—</div><div class="leaderboard-name">Tú (Live User)</div><div class="leaderboard-score">'+fmt(userScore)+' VYCH</div></div>';
 
       return '<section class="page">'+header(t("statsKicker"),t("statsTitle"),t("statsDesc"),t("onlyDevice"))+
-      '<div class="stats-tiles"><article class="card stat-tile"><span>'+t("totalSupply")+'</span><strong data-testid="value-total-supply">'+fmtInt(TOTAL_SUPPLY/1000000)+' M</strong><em>'+t("referenceDemo")+'</em></article><article class="card stat-tile"><span>'+t("miningAllocation")+'</span><strong data-testid="value-mining-allocation">'+fmtInt(MINING_ALLOCATION/1000000)+' M</strong><em>60% '+t("percentOfSupply")+'</em></article><article class="card stat-tile"><span>'+t("blocksMined")+'</span><strong data-testid="value-total-blocks">'+fmtInt(state.blocksTotal||state.blocks.length)+'</strong><em>'+t("localDemo")+'</em></article><article class="card stat-tile"><span>'+t("todayGain")+'</span><strong data-testid="value-today-earnings">'+fmt(state.today)+'</strong><em>VYCH · UTC</em></article><article class="card stat-tile"><span>'+t("lifetimeGain")+'</span><strong data-testid="value-lifetime-earnings">'+fmt(state.lifetime)+'</strong><em>VYCH · '+t("localDemo")+'</em></article><article class="card stat-tile"><span>'+t("supplyShare")+'</span><strong data-testid="value-supply-share">'+fmt(share,6)+'%</strong><em>'+t("balanceAvailable")+' / '+t("totalSupply")+'</em></article></div>'+
-      '<article class="card progress-section"><div class="allocation-head"><div><h2>'+t("miningProgress")+'</h2><p>'+t("pool")+'</p></div><strong>60%</strong></div><div class="progress-line"><span>'+t("globalProgress")+'</span><strong data-testid="value-global-mining-progress">'+fmtInt(globalMined)+' / '+fmtInt(MINING_ALLOCATION)+' VYCH · '+fmt(globalProgress,2)+'%</strong></div><div class="progress-track"><div class="global-fill" style="width:'+globalProgress+'%"></div></div><div class="progress-line"><span>'+t("personalProgress")+'</span><strong data-testid="value-personal-mining-progress">'+fmt(state.balance)+' / '+fmtInt(MINING_ALLOCATION)+' VYCH · '+fmt(personalProgress,4)+'%</strong></div><div class="progress-track"><div class="personal-fill" style="width:'+personalProgress+'%"></div></div><p class="progress-foot">'+t("globalDemoNote")+'</p></article>'+
+      '<div class="stats-tiles"><article class="card stat-tile"><span>'+t("totalSupply")+'</span><strong data-testid="value-total-supply">'+fmtInt(TOTAL_SUPPLY/1000000)+' M</strong><em>'+t("referenceDemo")+'</em></article><article class="card stat-tile"><span>'+t("miningAllocation")+'</span><strong data-testid="value-mining-allocation">'+fmtInt(MINING_ALLOCATION/1000000)+' M</strong><em>60% '+t("percentOfSupply")+'</em></article><article class="card stat-tile"><span>'+t("blocksMined")+'</span><strong data-testid="value-total-blocks">'+fmtInt(globalStats?globalStats.blocksTotal:(state.blocksTotal||state.blocks.length))+'</strong><em>'+(globalStats?t("communityBlocks",{n:fmtInt(state.blocksTotal)}):t("localDemo"))+'</em></article><article class="card stat-tile"><span>'+t("todayGain")+'</span><strong data-testid="value-today-earnings">'+fmt(state.today)+'</strong><em>VYCH · UTC</em></article><article class="card stat-tile"><span>'+t("lifetimeGain")+'</span><strong data-testid="value-lifetime-earnings">'+fmt(state.lifetime)+'</strong><em>VYCH · '+t("localDemo")+'</em></article><article class="card stat-tile"><span>'+t("supplyShare")+'</span><strong data-testid="value-supply-share">'+fmt(share,6)+'%</strong><em>'+t("balanceAvailable")+' / '+t("totalSupply")+'</em></article></div>'+
+      '<article class="card progress-section"><div class="allocation-head"><div><h2>'+t("miningProgress")+'</h2><p>'+t("pool")+'</p></div><strong>60%</strong></div><div class="progress-line"><span>'+t("globalProgress")+'</span><strong data-testid="value-global-mining-progress">'+fmtInt(globalMined)+' / '+fmtInt(MINING_ALLOCATION)+' VYCH · '+fmt(globalProgress,2)+'%</strong></div><div class="progress-track"><div class="global-fill" style="width:'+globalProgress+'%"></div></div><div class="progress-line"><span>'+t("personalProgress")+'</span><strong data-testid="value-personal-mining-progress">'+fmt(state.balance)+' / '+fmtInt(MINING_ALLOCATION)+' VYCH · '+fmt(personalProgress,4)+'%</strong></div><div class="progress-track"><div class="personal-fill" style="width:'+personalProgress+'%"></div></div><p class="progress-foot">'+t(globalStats?"globalNoteLive":"globalDemoNote")+'</p></article>'+
       '<article class="card leaderboard-card"><div class="card-title"><span>'+t("leaderboardTitle")+'</span><span class="right">Top 100</span></div><p style="font-size:9px;color:var(--muted);margin:4px 0 0">'+t("leaderboardDesc")+'</p><div class="leaderboard-list">'+leaderboardHTML+'</div></article></section>';
     }
     function renderWalletView(){
@@ -903,7 +950,7 @@
       const tg = window.Telegram && window.Telegram.WebApp;
       const userName = tg?.initDataUnsafe?.user?.username || tg?.initDataUnsafe?.user?.first_name || "Tú (Live User)";
       const block={id:"b"+now()+Math.random().toString(16).slice(2,6),level:levelFor(state.balance),multiplier:state.multiplier,server:currentServer(),miner:userName,reward,time:now()};
-      state.blocks.unshift(block);state.blocks=state.blocks.slice(0,25);state.blocksTotal=(state.blocksTotal||0)+1;save();render();showToast(t("blockMined",{amount:fmt(reward)}));
+      state.blocks.unshift(block);state.blocks=state.blocks.slice(0,25);state.blocksTotal=(state.blocksTotal||0)+1;pendingBlocks++;save();render();showToast(t("blockMined",{amount:fmt(reward)}));
     }
     async function buyServer(serverId,days){
       const server=servers.find(s=>s.id===serverId),duration=durations.find(d=>d.days===Number(days));if(!server||!duration)return;
@@ -930,18 +977,38 @@
         });
       }
     }
+    function refLink(){const tg=window.Telegram&&window.Telegram.WebApp;const id=(tg&&tg.initDataUnsafe&&tg.initDataUnsafe.user&&tg.initDataUnsafe.user.id)||"demo";return "https://t.me/vychminer_bot?start=ref_"+id}
+    function refShareHtml(){return '<div class="ref-share"><div class="ref-link-box"><small>'+t("refLinkLabel")+'</small><code data-testid="value-ref-link">'+refLink()+'</code></div><div class="ref-action"><button class="primary-btn" id="copyInvite" data-testid="button-copy-invite">'+t("copyInvite")+'</button><button class="secondary-btn" id="shareTelegram" data-testid="button-share-telegram">'+t("shareTelegram")+'</button><button class="secondary-btn" id="shareOther" data-testid="button-share-other">'+t("shareOther")+'</button></div></div>'}
+    function openExternal(url){const tg=window.Telegram&&window.Telegram.WebApp;if(tg&&tg.openLink)tg.openLink(url);else window.open(url,"_blank")}
     async function copyInvite(){
-      const tg = window.Telegram && window.Telegram.WebApp;
-      const userId = tg?.initDataUnsafe?.user?.id || "demo";
-      const link="https://t.me/vychminer_bot?start=ref_" + userId;
+      const link=refLink();
       try{await navigator.clipboard.writeText(link);showToast(t("inviteCopied"));}
       catch(e){const ta=document.createElement("textarea");ta.value=link;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");showToast(t("inviteCopied"))}catch(err){showToast(link)}ta.remove()}
+    }
+    function shareTelegram(){
+      const tg=window.Telegram&&window.Telegram.WebApp,u="https://t.me/share/url?url="+encodeURIComponent(refLink())+"&text="+encodeURIComponent(t("shareText"));
+      if(tg&&tg.openTelegramLink)tg.openTelegramLink(u);else window.open(u,"_blank");
+    }
+    function openShareSheet(link,text){
+      const u=encodeURIComponent(link),m=encodeURIComponent(text+" "+link);
+      const items=[["WhatsApp","https://wa.me/?text="+m],["X","https://twitter.com/intent/tweet?text="+encodeURIComponent(text)+"&url="+u],["Facebook","https://www.facebook.com/sharer/sharer.php?u="+u],["Email","mailto:?subject="+encodeURIComponent("VYCH Coin Miner")+"&body="+m]];
+      const root=document.getElementById("modalRoot");
+      root.innerHTML='<div class="modal-backdrop" role="presentation"><section class="modal" role="dialog" aria-modal="true"><h2>'+t("shareSheetTitle")+'</h2><div class="share-grid">'+items.map((it,i)=>'<button class="secondary-btn" data-share="'+i+'">'+it[0]+'</button>').join("")+'<button class="secondary-btn" id="shareCopy">'+t("copyInvite")+'</button></div><div class="modal-actions"><button class="secondary-btn" id="shareClose">'+t("close")+'</button></div></section></div>';
+      root.querySelectorAll("[data-share]").forEach(b=>b.onclick=()=>{openExternal(items[Number(b.dataset.share)][1]);closeDialog(false)});
+      root.querySelector("#shareCopy").onclick=()=>{closeDialog(false);copyInvite()};
+      root.querySelector("#shareClose").onclick=()=>closeDialog(false);
+      root.querySelector(".modal-backdrop").addEventListener("click",e=>{if(e.target.classList.contains("modal-backdrop"))closeDialog(false)});
+    }
+    async function shareOther(){
+      const link=refLink(),text=t("shareText");
+      if(navigator.share){try{await navigator.share({title:"VYCH Coin Miner",text,url:link});return}catch(e){if(e&&e.name==="AbortError")return}}
+      openShareSheet(link,text);
     }
     async function claimEnergy(){
       syncDaily();if(state.adEnergyCount>=100){showToast(t("energyAdLimit"));return}
       showToast("Loading ad...");
       const completed = await triggerRewardedAd();
-      if (!completed) { showToast(t("adNotCompleted")); return; }
+      if (!completed) { showToast(t("adNotCompleted") + (lastAdError ? " (" + lastAdError + ")" : "")); return; }
       updateEnergy();const gained=300+Math.floor(Math.random()*201);
       state.energy=Math.min(cap(state),state.energy+gained);
       state.energyAt=now();state.adEnergyCount++;save();render();
@@ -973,7 +1040,7 @@
         if(state.adSpinCount>=15){showToast(t("adSpinLimit"));return}
         showToast("Loading ad...");
         const completed = await triggerRewardedAd();
-        if (!completed) { showToast(t("adNotCompleted")); return; }
+        if (!completed) { showToast(t("adNotCompleted") + (lastAdError ? " (" + lastAdError + ")" : "")); return; }
         state.adSpinCount++;
       }else{
         if(state.freeSpinUsed){showToast(t("freeSpinUsedToast"));return}
@@ -1016,6 +1083,8 @@
       const wDisconnect=document.getElementById("walletDisconnect");
       if(wDisconnect)wDisconnect.onclick=async()=>{try{await tonConnectUI.disconnect()}catch(e){}};
       const copy=document.getElementById("copyInvite");if(copy)copy.onclick=copyInvite;
+      const shareTg=document.getElementById("shareTelegram");if(shareTg)shareTg.onclick=shareTelegram;
+      const shareOt=document.getElementById("shareOther");if(shareOt)shareOt.onclick=shareOther;
       const energy=document.getElementById("claimEnergy");if(energy)energy.onclick=claimEnergy;
       const streakBtn=document.getElementById("claimStreak");if(streakBtn)streakBtn.onclick=claimStreak;
       const adSpin=document.getElementById("adSpin");if(adSpin)adSpin.onclick=()=>spin(true);
@@ -1029,6 +1098,7 @@
     syncFromServer();
     setInterval(()=>{
       const dailyReset=updateEnergy();
+      tick++;if(tick%5===0)flushBlocks();if(tick%8===0)fetchGlobal();
       if(dailyReset&&active==="tareas"){render();return}
       if(active==="minar"){
         const history=document.getElementById("blockHistoryContent");if(history)history.innerHTML=renderBlockHistoryHtml();
@@ -1049,9 +1119,9 @@
       if(active==="stats"){
         const today=document.querySelector('[data-testid="value-today-earnings"]');if(today)today.textContent=fmt(state.today);
         const total=document.querySelector('[data-testid="value-lifetime-earnings"]');if(total)total.textContent=fmt(state.lifetime);
-        const blockTotal=document.querySelector('[data-testid="value-total-blocks"]');if(blockTotal)blockTotal.textContent=fmtInt(state.blocksTotal||state.blocks.length);
+        const blockTotal=document.querySelector('[data-testid="value-total-blocks"]');if(blockTotal)blockTotal.textContent=fmtInt(globalStats?globalStats.blocksTotal:(state.blocksTotal||state.blocks.length));
         const supplyShare=document.querySelector('[data-testid="value-supply-share"]');if(supplyShare)supplyShare.textContent=fmt(state.balance/TOTAL_SUPPLY*100,6)+'%';
-        const globalMined=state.balance;
+        const globalMined=globalStats?globalStats.minedTotal:state.balance;
         const personal=document.querySelector('[data-testid="value-personal-mining-progress"]');if(personal)personal.textContent=fmt(state.balance)+" / "+fmtInt(MINING_ALLOCATION)+" VYCH · "+fmt(Math.min(100,state.balance/MINING_ALLOCATION*100),4)+"%";
         const personalFill=document.querySelector(".personal-fill");if(personalFill)personalFill.style.width=Math.min(100,state.balance/MINING_ALLOCATION*100)+"%";
         const global=document.querySelector('[data-testid="value-global-mining-progress"]');if(global)global.textContent=fmtInt(globalMined)+" / "+fmtInt(MINING_ALLOCATION)+" VYCH · "+fmt(Math.min(100,globalMined/MINING_ALLOCATION*100),2)+"%";

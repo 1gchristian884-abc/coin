@@ -145,6 +145,80 @@ app.post('/api/invoice', auth, async (req, res) => {
   }
 });
 
+// ---------- Bloques y estadísticas de la comunidad ----------
+// Cubeta de tokens por usuario: limita cuántos bloques se aceptan (anti-spam).
+const buckets = new Map();
+function takeTokens(userId, want) {
+  const CAP = 200, PER_SEC = 1 / 3, nowMs = Date.now();
+  const b = buckets.get(userId) || { tokens: CAP, ts: nowMs };
+  b.tokens = Math.min(CAP, b.tokens + ((nowMs - b.ts) / 1000) * PER_SEC);
+  b.ts = nowMs;
+  const granted = Math.min(want, Math.floor(b.tokens));
+  b.tokens -= granted;
+  buckets.set(userId, b);
+  return granted;
+}
+setInterval(() => { const cut = Date.now() - 3600000; for (const [k, v] of buckets) if (v.ts < cut) buckets.delete(k); }, 3600000);
+
+app.post('/api/blocks', auth, async (req, res) => {
+  try {
+    const count = Math.max(1, Math.min(50, Math.floor(Number(req.body && req.body.count) || 1)));
+    const level = Math.max(1, Math.min(100, Math.floor(Number(req.body && req.body.level) || 1)));
+    await ensureUser(req.tgUser);
+    const granted = takeTokens(req.tgUser.id, count);
+    if (!granted) return res.json({ accepted: 0 });
+    // La recompensa y el servidor los decide la base de datos, no el cliente.
+    const { rows } = await pool.query('SELECT multiplier, automine FROM users WHERE id = $1', [req.tgUser.id]);
+    const u = rows[0], am = u.automine;
+    const serverId = am && Number(am.endsAt) > Date.now() ? String(am.serverId) : 'base';
+    const reward = 0.5 * u.multiplier;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO blocks (user_id, level, multiplier, server_id, reward)
+         SELECT $1::bigint, $2::int, $3::int, $4::text, $5::numeric FROM generate_series(1, $6::int)`,
+        [req.tgUser.id, level, u.multiplier, serverId, reward, granted]);
+      await client.query('UPDATE stats SET blocks_total = blocks_total + $1::bigint, mined_total = mined_total + $2::numeric WHERE id = 1',
+        [granted, granted * reward]);
+      if (Math.random() < 0.02) await client.query('DELETE FROM blocks WHERE id < (SELECT COALESCE(MAX(id), 0) - 1000 FROM blocks)');
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    res.json({ accepted: granted });
+  } catch (e) {
+    console.error('/api/blocks POST falló:', e.message);
+    res.status(500).json({ error: 'db_error' });
+  }
+});
+
+app.get('/api/blocks', auth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      'SELECT level, multiplier, server_id, reward, created_at FROM blocks ORDER BY id DESC LIMIT 25');
+    res.json({ blocks: rows });
+  } catch (e) {
+    console.error('/api/blocks GET falló:', e.message);
+    res.status(500).json({ error: 'db_error' });
+  }
+});
+
+app.get('/api/stats', auth, async (req, res) => {
+  try {
+    const st = (await pool.query('SELECT blocks_total, mined_total FROM stats WHERE id = 1')).rows[0];
+    const miners = (await pool.query('SELECT COUNT(*)::int AS n FROM users')).rows[0].n;
+    const auto = (await pool.query(`
+      SELECT COALESCE(SUM(
+        LEAST(1, GREATEST(0, (extract(epoch from now()) * 1000 - (automine->>'startedAt')::numeric)
+          / NULLIF((automine->>'endsAt')::numeric - (automine->>'startedAt')::numeric, 0)))
+        * (automine->>'rewardTotal')::numeric), 0) AS total
+      FROM users WHERE automine IS NOT NULL`)).rows[0].total;
+    res.json({ blocksTotal: Number(st.blocks_total), minedTotal: Number(st.mined_total) + Number(auto), miners });
+  } catch (e) {
+    console.error('/api/stats falló:', e.message);
+    res.status(500).json({ error: 'db_error' });
+  }
+});
+
 // ---------- Bot ----------
 function parsePayload(payload) {
   const [uid, itemKey] = String(payload).split('|');
@@ -227,6 +301,12 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS payments (
   charge_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id),
   item_key TEXT NOT NULL, stars INT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS blocks (
+  id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, level INT NOT NULL, multiplier INT NOT NULL,
+  server_id TEXT NOT NULL, reward NUMERIC NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS stats (
+  id INT PRIMARY KEY, blocks_total BIGINT NOT NULL DEFAULT 0, mined_total NUMERIC NOT NULL DEFAULT 0);
+INSERT INTO stats (id) VALUES (1) ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS referrals (
   referred_id BIGINT PRIMARY KEY REFERENCES users(id),
   referrer_id BIGINT NOT NULL REFERENCES users(id),

@@ -91,6 +91,25 @@ async function ensureUser(user) {
   );
 }
 
+async function creditUser(client, userId, amount, reason, refId = null) {
+  if (!Number.isFinite(amount) || amount === 0) {
+    throw new Error('creditUser: amount debe ser un número finito no cero');
+  }
+  if (!reason) throw new Error('creditUser: reason es obligatorio');
+
+  const { rows } = await client.query(
+    'UPDATE users SET balance = balance + $1::numeric WHERE id = $2 RETURNING balance',
+    [amount, userId]
+  );
+  if (!rows.length) throw new Error(`creditUser: usuario ${userId} no encontrado`);
+  await client.query(
+    `INSERT INTO balance_ledger (user_id, amount, reason, ref_id)
+     VALUES ($1, $2::numeric, $3, $4)`,
+    [userId, amount, reason, refId]
+  );
+  return Number(rows[0].balance);
+}
+
 // ---------- Express ----------
 const app = express();
 app.use(express.json({ limit: '10kb' }));
@@ -112,11 +131,26 @@ app.get('/api/me', auth, async (req, res) => {
   try {
   await ensureUser(req.tgUser);
   const { rows } = await pool.query(
-    `SELECT multiplier, max_capacity, automine,
+    `SELECT id, username, balance, multiplier, max_capacity, automine, last_block_at,
             (SELECT COUNT(*) FROM referrals WHERE referrer_id = $1)::int AS referrals,
             (SELECT COUNT(*) FROM payments WHERE user_id = $1)::int AS purchases
      FROM users WHERE id = $1`, [req.tgUser.id]);
-  res.json(rows[0]);
+  const row = rows[0];
+  const user = {
+    id: row.id,
+    username: row.username,
+    balance: Number(row.balance),
+    multiplier: row.multiplier,
+    max_capacity: row.max_capacity,
+    automine: row.automine,
+  };
+  res.json({
+    ...row,
+    ...user,
+    user,
+    lastBlockAt: row.last_block_at ? Math.floor(new Date(row.last_block_at).getTime() / 1000) : 0,
+    serverTime: Math.floor(Date.now() / 1000),
+  });
   } catch (e) {
     console.error('/api/me falló:', e.message);
     res.status(500).json({ error: 'db_error' });
@@ -146,49 +180,59 @@ app.post('/api/invoice', auth, async (req, res) => {
 });
 
 // ---------- Bloques y estadísticas de la comunidad ----------
-// Cubeta de tokens por usuario: limita cuántos bloques se aceptan (anti-spam).
-const buckets = new Map();
-function takeTokens(userId, want) {
-  const CAP = 200, PER_SEC = 1 / 3, nowMs = Date.now();
-  const b = buckets.get(userId) || { tokens: CAP, ts: nowMs };
-  b.tokens = Math.min(CAP, b.tokens + ((nowMs - b.ts) / 1000) * PER_SEC);
-  b.ts = nowMs;
-  const granted = Math.min(want, Math.floor(b.tokens));
-  b.tokens -= granted;
-  buckets.set(userId, b);
-  return granted;
-}
-setInterval(() => { const cut = Date.now() - 3600000; for (const [k, v] of buckets) if (v.ts < cut) buckets.delete(k); }, 3600000);
-
 app.post('/api/blocks', auth, async (req, res) => {
+  const userId = req.tgUser.id;
+  const level = Math.max(1, Math.min(100, Math.floor(Number(req.body && req.body.level) || 1)));
+  let client;
   try {
-    const count = Math.max(1, Math.min(50, Math.floor(Number(req.body && req.body.count) || 1)));
-    const level = Math.max(1, Math.min(100, Math.floor(Number(req.body && req.body.level) || 1)));
+    client = await pool.connect();
     await ensureUser(req.tgUser);
-    const granted = takeTokens(req.tgUser.id, count);
-    if (!granted) return res.json({ accepted: 0 });
-    // La recompensa y el servidor los decide la base de datos, no el cliente.
-    const { rows } = await pool.query('SELECT multiplier, automine FROM users WHERE id = $1', [req.tgUser.id]);
-    const u = rows[0], am = u.automine;
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT multiplier, automine, last_block_at FROM users WHERE id = $1 FOR UPDATE',
+      [userId]
+    );
+    const u = rows[0];
+    if (!u) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'user_not_found' });
+    }
+    const now = new Date();
+    if (u.last_block_at && now.getTime() - new Date(u.last_block_at).getTime() < 3000) {
+      await client.query('ROLLBACK');
+      return res.status(429).json({ error: 'too_fast' });
+    }
+
+    // El servidor decide la recompensa y acepta como máximo un bloque por llamada.
+    const am = u.automine;
     const serverId = am && Number(am.endsAt) > Date.now() ? String(am.serverId) : 'base';
     const reward = 0.5 * u.multiplier;
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(
-        `INSERT INTO blocks (user_id, level, multiplier, server_id, reward)
-         SELECT $1::bigint, $2::int, $3::int, $4::text, $5::numeric FROM generate_series(1, $6::int)`,
-        [req.tgUser.id, level, u.multiplier, serverId, reward, granted]);
-      await client.query('UPDATE stats SET blocks_total = blocks_total + $1::bigint, mined_total = mined_total + $2::numeric WHERE id = 1',
-        [granted, granted * reward]);
-      if (Math.random() < 0.02) await client.query('DELETE FROM blocks WHERE id < (SELECT COALESCE(MAX(id), 0) - 1000 FROM blocks)');
-      await client.query('COMMIT');
-    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
-    res.json({ accepted: granted });
+    const blockResult = await client.query(
+      `INSERT INTO blocks (user_id, level, multiplier, server_id, reward, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      [userId, level, u.multiplier, serverId, reward, now]
+    );
+    const blockId = blockResult.rows[0].id;
+    const balance = await creditUser(client, userId, reward, 'block_mined', String(blockId));
+    await client.query('UPDATE users SET last_block_at = $2 WHERE id = $1', [userId, now]);
+    await client.query(
+      'UPDATE stats SET blocks_total = blocks_total + 1, mined_total = mined_total + $1::numeric WHERE id = 1',
+      [reward]
+    );
+    if (Math.random() < 0.02) {
+      await client.query('DELETE FROM blocks WHERE id < (SELECT COALESCE(MAX(id), 0) - 1000 FROM blocks)');
+    }
+    await client.query('COMMIT');
+    res.json({ accepted: 1, block: { id: blockId, reward }, balance });
   } catch (e) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (rollbackError) {
+        console.error('POST /api/blocks rollback falló:', rollbackError.message);
+      }
+    }
     console.error('/api/blocks POST falló:', e.message);
     res.status(500).json({ error: 'db_error' });
-  }
+  } finally { if (client) client.release(); }
 });
 
 app.get('/api/blocks', auth, async (req, res) => {
@@ -297,13 +341,22 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   id BIGINT PRIMARY KEY, username TEXT,
   multiplier INT NOT NULL DEFAULT 1, max_capacity INT NOT NULL DEFAULT 600,
-  automine JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+  automine JSONB, balance NUMERIC NOT NULL DEFAULT 0,
+  last_block_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+ALTER TABLE users ADD COLUMN IF NOT EXISTS balance NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_block_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS payments (
   charge_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id),
   item_key TEXT NOT NULL, stars INT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS blocks (
   id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, level INT NOT NULL, multiplier INT NOT NULL,
   server_id TEXT NOT NULL, reward NUMERIC NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS idx_blocks_user_created_at ON blocks(user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS balance_ledger (
+  id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id),
+  amount NUMERIC NOT NULL, reason TEXT NOT NULL, ref_id TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS idx_ledger_user_created_at ON balance_ledger(user_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS stats (
   id INT PRIMARY KEY, blocks_total BIGINT NOT NULL DEFAULT 0, mined_total NUMERIC NOT NULL DEFAULT 0);
 INSERT INTO stats (id) VALUES (1) ON CONFLICT DO NOTHING;
@@ -313,10 +366,59 @@ CREATE TABLE IF NOT EXISTS referrals (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 `;
 
+async function payAutomine() {
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT id, automine FROM users WHERE automine IS NOT NULL FOR UPDATE'
+    );
+    const now = Date.now();
+    for (const row of rows) {
+      const job = row.automine;
+      const startedAt = Number(job.startedAt);
+      const endsAt = Number(job.endsAt);
+      const rewardTotal = Number(job.rewardTotal);
+      const duration = endsAt - startedAt;
+      if (![startedAt, endsAt, rewardTotal].every(Number.isFinite) || duration <= 0 || rewardTotal <= 0) {
+        throw new Error(`Automine inválido para usuario ${row.id}`);
+      }
+      const fraction = Math.max(0, Math.min(1, (now - startedAt) / duration));
+      const target = Math.round(Math.min(rewardTotal, rewardTotal * fraction) * 1e8) / 1e8;
+      const paid = Math.max(0, Number(job.paid) || 0);
+      const amount = Math.max(0, target - paid);
+      if (!amount) continue;
+
+      await creditUser(client, row.id, amount, 'automine', `automine:${startedAt}`);
+      await client.query(
+        `UPDATE users
+         SET automine = automine || jsonb_build_object('paid', $2::numeric)
+         WHERE id = $1`,
+        [row.id, target]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (e) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (rollbackError) {
+        console.error('automine rollback falló:', rollbackError.message);
+      }
+    }
+    console.error('automine tick falló:', e.message);
+  } finally {
+    if (client) client.release();
+  }
+}
+
 app.listen(PORT, async () => {
   console.log(`Servidor activo en el puerto ${PORT}`);
-  try { await pool.query(SCHEMA); console.log('Tablas listas'); }
-  catch (e) { console.error('Error creando tablas:', e.message); }
+  try {
+    await pool.query(SCHEMA);
+    console.log('Tablas listas');
+    await payAutomine();
+    setInterval(payAutomine, 60_000);
+  } catch (e) { console.error('Error creando tablas:', e.message); }
   await bot.telegram.setWebhook(`${PUBLIC_URL}${hookPath}`, {
     allowed_updates: ['message', 'pre_checkout_query'],
   });

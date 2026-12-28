@@ -254,7 +254,10 @@
     async function flushBlocks() {
       if (!pendingBlocks) return;
       const n = Math.min(50, pendingBlocks); pendingBlocks -= n;
-      try { await api('/api/blocks', { method: 'POST', retries: 1, body: JSON.stringify({ count: n, level: levelFor(state.balance) }) }); }
+      try {
+        const result = await api('/api/blocks', { method: 'POST', retries: 1, body: JSON.stringify({ count: n, level: levelFor(state.balance) }) });
+        pendingBlocks = Math.min(200, pendingBlocks + Math.max(0, n - Number(result.accepted || 0)));
+      }
       catch (e) { pendingBlocks = Math.min(200, pendingBlocks + n); }
     }
     async function syncFromServer() {

@@ -9,9 +9,9 @@ const { Pool } = require('pg');
 // ---------- Config (todo por variables de entorno) ----------
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const DATABASE_URL = process.env.DATABASE_URL;
-const WEBAPP_URL = process.env.WEBAPP_URL; // ej: https://coin-vych.vercel.app
-const PUBLIC_URL = process.env.PUBLIC_URL; // URL pública de ESTE backend (Render)
-const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET; // string aleatorio largo
+const WEBAPP_URL = process.env.WEBAPP_URL;
+const PUBLIC_URL = process.env.PUBLIC_URL;
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 const PORT = process.env.PORT || 3000;
 
 for (const [k, v] of Object.entries({ BOT_TOKEN, DATABASE_URL, WEBAPP_URL, PUBLIC_URL, WEBHOOK_SECRET })) {
@@ -24,7 +24,7 @@ process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e))
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e));
 const bot = new Telegraf(BOT_TOKEN);
 
-// ---------- Catálogo (los precios los define el SERVIDOR) ----------
+// ---------- Catálogo ----------
 const DAYS = [1, 7, 15, 30, 60];
 const SERVERS = {
   basset: { name: 'Basset', daily: 300000, prices: [499, 3499, 6999, 12999, 23999] },
@@ -38,7 +38,6 @@ const ENERGY = [
   { amount: 3000, stars: 2149 }, { amount: 6000, stars: 4099 }, { amount: 12000, stars: 7799 },
 ];
 
-// itemKey: "srv:basset:7" | "mul:4" | "eng:2"
 function resolveItem(itemKey) {
   const [type, a, b] = String(itemKey).split(':');
   if (type === 'srv') {
@@ -57,7 +56,7 @@ function resolveItem(itemKey) {
   return null;
 }
 
-// ---------- Validación de initData de Telegram ----------
+// ---------- Validación de initData ----------
 function validateInitData(initData) {
   if (!initData) return null;
   const params = new URLSearchParams(initData);
@@ -72,7 +71,7 @@ function validateInitData(initData) {
   const a = Buffer.from(calc, 'hex'); const b = Buffer.from(hash, 'hex');
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   const authDate = Number(params.get('auth_date'));
-  if (!authDate || Date.now() / 1000 - authDate > 86400) return null; // máx 24 h
+  if (!authDate || Date.now() / 1000 - authDate > 86400) return null;
   try { return JSON.parse(params.get('user')); } catch { return null; }
 }
 
@@ -96,7 +95,6 @@ async function creditUser(client, userId, amount, reason, refId = null) {
     throw new Error('creditUser: amount debe ser un número finito no cero');
   }
   if (!reason) throw new Error('creditUser: reason es obligatorio');
-
   const { rows } = await client.query(
     'UPDATE users SET balance = balance + $1::numeric WHERE id = $2 RETURNING balance',
     [amount, userId]
@@ -113,13 +111,9 @@ async function creditUser(client, userId, amount, reason, refId = null) {
 // ---------- Express ----------
 const app = express();
 app.use(express.json({ limit: '10kb' }));
-// La autenticación va por el initData firmado (no por cookies), así que CORS abierto es seguro.
 app.use(cors());
-
-// NO se sirve todo el directorio (antes exponía server.js). Solo lo necesario:
 app.get('/health', (req, res) => res.send('ok'));
 
-// Manifiesto de TonConnect servido desde aquí (siempre público, con CORS abierto)
 app.get('/tonconnect-manifest.json', (req, res) => res.json({
   url: WEBAPP_URL.replace(/\/+$/, ''),
   name: 'VYCH Coin Miner',
@@ -129,28 +123,28 @@ app.get('/icon.png', (req, res) => res.sendFile(path.join(__dirname, 'icon.png')
 
 app.get('/api/me', auth, async (req, res) => {
   try {
-  await ensureUser(req.tgUser);
-  const { rows } = await pool.query(
-    `SELECT id, username, balance, multiplier, max_capacity, automine, last_block_at,
-            (SELECT COUNT(*) FROM referrals WHERE referrer_id = $1)::int AS referrals,
-            (SELECT COUNT(*) FROM payments WHERE user_id = $1)::int AS purchases
-     FROM users WHERE id = $1`, [req.tgUser.id]);
-  const row = rows[0];
-  const user = {
-    id: row.id,
-    username: row.username,
-    balance: Number(row.balance),
-    multiplier: row.multiplier,
-    max_capacity: row.max_capacity,
-    automine: row.automine,
-  };
-  res.json({
-    ...row,
-    ...user,
-    user,
-    lastBlockAt: row.last_block_at ? Math.floor(new Date(row.last_block_at).getTime() / 1000) : 0,
-    serverTime: Math.floor(Date.now() / 1000),
-  });
+    await ensureUser(req.tgUser);
+    const { rows } = await pool.query(
+      `SELECT id, username, balance, multiplier, max_capacity, automine, last_block_at,
+              (SELECT COUNT(*) FROM referrals WHERE referrer_id = $1)::int AS referrals,
+              (SELECT COUNT(*) FROM payments WHERE user_id = $1)::int AS purchases
+       FROM users WHERE id = $1`, [req.tgUser.id]);
+    const row = rows[0];
+    const user = {
+      id: row.id,
+      username: row.username,
+      balance: Number(row.balance),
+      multiplier: row.multiplier,
+      max_capacity: row.max_capacity,
+      automine: row.automine,
+    };
+    res.json({
+      ...row,
+      ...user,
+      user,
+      lastBlockAt: row.last_block_at ? Math.floor(new Date(row.last_block_at).getTime() / 1000) : 0,
+      serverTime: Math.floor(Date.now() / 1000),
+    });
   } catch (e) {
     console.error('/api/me falló:', e.message);
     res.status(500).json({ error: 'db_error' });
@@ -163,7 +157,7 @@ app.post('/api/invoice', auth, async (req, res) => {
   try {
     await ensureUser(req.tgUser);
     const nonce = crypto.randomBytes(4).toString('hex');
-    const payload = `${req.tgUser.id}|${req.body.itemKey}|${nonce}`; // < 128 bytes
+    const payload = `${req.tgUser.id}|${req.body.itemKey}|${nonce}`;
     const invoiceLink = await bot.telegram.createInvoiceLink({
       title: item.title,
       description: `Compra en VYCH Coin Miner: ${item.title}`,
@@ -179,7 +173,7 @@ app.post('/api/invoice', auth, async (req, res) => {
   }
 });
 
-// ---------- Bloques y estadísticas de la comunidad ----------
+// ---------- Bloques ----------
 app.post('/api/blocks', auth, async (req, res) => {
   const userId = req.tgUser.id;
   const level = Math.max(1, Math.min(100, Math.floor(Number(req.body && req.body.level) || 1)));
@@ -202,8 +196,6 @@ app.post('/api/blocks', auth, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(429).json({ error: 'too_fast' });
     }
-
-    // El servidor decide la recompensa y acepta como máximo un bloque por llamada.
     const am = u.automine;
     const serverId = am && Number(am.endsAt) > Date.now() ? String(am.serverId) : 'base';
     const reward = 0.5 * u.multiplier;
@@ -246,9 +238,13 @@ app.get('/api/blocks', auth, async (req, res) => {
   }
 });
 
+// ---------- Stats (global real) ----------
 app.get('/api/stats', auth, async (req, res) => {
   try {
-    const st = (await pool.query('SELECT blocks_total, mined_total FROM stats WHERE id = 1')).rows[0];
+    const st = (await pool.query(
+      `SELECT (SELECT COUNT(*)::int FROM blocks) AS blocks_total,
+              (SELECT COALESCE(SUM(reward),0)::numeric FROM blocks) AS mined_total`
+    )).rows[0];
     const miners = (await pool.query('SELECT COUNT(*)::int AS n FROM users')).rows[0].n;
     const auto = (await pool.query(`
       SELECT COALESCE(SUM(
@@ -259,6 +255,49 @@ app.get('/api/stats', auth, async (req, res) => {
     res.json({ blocksTotal: Number(st.blocks_total), minedTotal: Number(st.mined_total) + Number(auto), miners });
   } catch (e) {
     console.error('/api/stats falló:', e.message);
+    res.status(500).json({ error: 'db_error' });
+  }
+});
+
+// ---------- Leaderboard ----------
+app.get('/api/leaderboard', auth, async (req, res) => {
+  try {
+    const me = req.tgUser.id;
+    const { rows } = await pool.query(
+      `SELECT id, username, balance
+       FROM users
+       ORDER BY balance DESC
+       LIMIT 100`
+    );
+    const ranked = rows.map((r, i) => ({
+      rank: i + 1,
+      id: String(r.id),
+      username: r.username || 'Miner',
+      balance: Number(r.balance),
+      isMe: String(r.id) === String(me),
+    }));
+    if (!ranked.some(x => x.isMe)) {
+      const mine = (await pool.query(
+        `SELECT COUNT(*)::int AS higher FROM users
+         WHERE balance > (SELECT balance FROM users WHERE id = $1)`,
+        [me]
+      )).rows[0].higher;
+      const meRow = (await pool.query(
+        'SELECT id, username, balance FROM users WHERE id = $1', [me]
+      )).rows[0];
+      if (meRow) {
+        ranked.push({
+          rank: mine + 1,
+          id: String(meRow.id),
+          username: meRow.username || 'Miner',
+          balance: Number(meRow.balance),
+          isMe: true,
+        });
+      }
+    }
+    res.json({ leaderboard: ranked });
+  } catch (e) {
+    console.error('/api/leaderboard falló:', e.message);
     res.status(500).json({ error: 'db_error' });
   }
 });
@@ -288,7 +327,6 @@ bot.on('successful_payment', async (ctx) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // charge_id único => idempotente si Telegram reenvía el evento
     const ins = await client.query(
       `INSERT INTO payments (charge_id, user_id, item_key, stars)
        VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING charge_id`,
@@ -321,7 +359,6 @@ bot.start(async (ctx) => {
   if (m) {
     const referrer = Number(m[1]);
     if (referrer !== ctx.from.id) {
-      // solo cuenta si el referido es nuevo y el referidor existe
       await pool.query(
         `INSERT INTO referrals (referred_id, referrer_id)
          SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM users WHERE id = $2)

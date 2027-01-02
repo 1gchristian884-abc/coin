@@ -225,6 +225,7 @@
     // El servidor manda en compras y referidos
     function applyServerState(me) {
       if (!me) return;
+      if (Number.isFinite(Number(me.balance))) state.balance = Number(me.balance);
       state.multiplier = Number(me.multiplier) || 1;
       const newMax = Math.max(CAPACITY_BASE, Number(me.max_capacity) || CAPACITY_BASE);
       const delta = newMax - cap(state);
@@ -253,12 +254,24 @@
     }
     async function flushBlocks() {
       if (!pendingBlocks) return;
-      const n = Math.min(50, pendingBlocks); pendingBlocks -= n;
+      if (Date.now() - (flushBlocks._last || 0) < 3500) return;
+      flushBlocks._last = Date.now();
+      pendingBlocks--;
       try {
-        const result = await api('/api/blocks', { method: 'POST', retries: 1, body: JSON.stringify({ count: n, level: levelFor(state.balance) }) });
-        pendingBlocks = Math.min(200, pendingBlocks + Math.max(0, n - Number(result.accepted || 0)));
+        const result = await api('/api/blocks', {
+          method: 'POST', retries: 1,
+          body: JSON.stringify({ count: 1, level: levelFor(state.balance) })
+        });
+        if (Number.isFinite(Number(result.balance))) {
+          state.balance = Number(result.balance);
+          save();
+          const el = document.querySelector('[data-testid="value-balance"]');
+          if (el) el.textContent = fmt(state.balance);
+        } else {
+          pendingBlocks++;
+        }
       }
-      catch (e) { pendingBlocks = Math.min(200, pendingBlocks + n); }
+      catch (e) { pendingBlocks++; }
     }
     async function syncFromServer() {
       try { applyServerState(await api('/api/me')); save(); await fetchGlobal(); render(); }
@@ -947,13 +960,51 @@
       state.balance+=amount;state.lifetime+=amount;state.today+=amount;save();
     }
     async function doMine(){
-      updateEnergy();if(state.energy<10){showToast(t("insufficientEnergy"));return}
-      state.energy-=10;state.energyAt=now();const reward=.5*state.multiplier;
-      earn(reward);
-      const tg = window.Telegram && window.Telegram.WebApp;
-      const userName = tg?.initDataUnsafe?.user?.username || tg?.initDataUnsafe?.user?.first_name || "Tú (Live User)";
-      const block={id:"b"+now()+Math.random().toString(16).slice(2,6),level:levelFor(state.balance),multiplier:state.multiplier,server:currentServer(),miner:userName,reward,time:now()};
-      state.blocks.unshift(block);state.blocks=state.blocks.slice(0,25);state.blocksTotal=(state.blocksTotal||0)+1;pendingBlocks++;save();render();showToast(t("blockMined",{amount:fmt(reward)}));
+      updateEnergy();
+      if(state.energy<10){showToast(t("insufficientEnergy"));return}
+      state.energy-=10;state.energyAt=now();save();render();
+
+      try {
+        const res = await api('/api/blocks', {
+          method: 'POST',
+          body: JSON.stringify({ count: 1, level: levelFor(state.balance) })
+        });
+        if (Number.isFinite(Number(res.balance))) state.balance = Number(res.balance);
+        if (res.block) {
+          const b = res.block;
+          state.blocks.unshift({
+            id: String(b.id),
+            level: levelFor(state.balance),
+            multiplier: state.multiplier,
+            server: currentServer(),
+            miner: (window.Telegram?.WebApp?.initDataUnsafe?.user?.username) || "Tú",
+            reward: Number(b.reward),
+            time: Date.now()
+          });
+          state.blocks = state.blocks.slice(0, 25);
+          state.blocksTotal = (state.blocksTotal || 0) + 1;
+        }
+        save(); render();
+        showToast(t("blockMined", { amount: fmt(Number(res.block?.reward ?? 0.5 * state.multiplier)) }));
+      } catch (err) {
+        const msg = String(err && err.message || "");
+        if (msg.includes("429")) {
+          state.energy += 10; state.energyAt = now(); save(); render();
+          showToast("Espera un momento antes de volver a minar.");
+          return;
+        }
+        const reward = .5 * state.multiplier;
+        earn(reward);
+        state.blocks.unshift({
+          id: "b" + now() + Math.random().toString(16).slice(2, 6),
+          level: levelFor(state.balance), multiplier: state.multiplier,
+          server: currentServer(), miner: "Tú (offline)", reward, time: now()
+        });
+        state.blocks = state.blocks.slice(0, 25);
+        state.blocksTotal = (state.blocksTotal || 0) + 1;
+        pendingBlocks++; save(); render();
+        showToast(t("blockMined", { amount: fmt(reward) }));
+      }
     }
     async function buyServer(serverId,days){
       const server=servers.find(s=>s.id===serverId),duration=durations.find(d=>d.days===Number(days));if(!server||!duration)return;
